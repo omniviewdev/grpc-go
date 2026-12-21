@@ -2643,7 +2643,15 @@ func (s) TestHeadersHTTPStatusGRPCStatus(t *testing.T) {
 // A failed write need not break reads. The server must retire the connection
 // rather than keep accepting requests for which it can never send a reply.
 func (s) TestServerWriteFailureReleasesPendingRPC(t *testing.T) {
-	server, client, cancel := setUp(t, 0, normal)
+	t.Run("direct", func(t *testing.T) { testServerWriteFailureReleasesPendingRPC(t, 0) })
+	// The entire response fits in one batch. No subsequent RPC or frame
+	// should be needed to discover the failed end-of-batch flush.
+	t.Run("buffered", func(t *testing.T) { testServerWriteFailureReleasesPendingRPC(t, 32<<10) })
+}
+
+func testServerWriteFailureReleasesPendingRPC(t *testing.T, writeBufferSize int) {
+	sc := &ServerConfig{BufferPool: mem.DefaultBufferPool(), WriteBufferSize: writeBufferSize}
+	server, client, cancel := setUpWithOptions(t, 0, sc, normal, ConnectOptions{BufferPool: mem.DefaultBufferPool()})
 	defer cancel()
 	defer server.stop()
 	defer client.Close(errors.New("test finished"))
