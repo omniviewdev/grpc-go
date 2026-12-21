@@ -2640,6 +2640,70 @@ func (s) TestHeadersHTTPStatusGRPCStatus(t *testing.T) {
 	}
 }
 
+// A failed write need not break reads. The server must retire the connection
+// rather than keep accepting requests for which it can never send a reply.
+func (s) TestServerWriteFailureReleasesPendingRPC(t *testing.T) {
+	server, client, cancel := setUp(t, 0, normal)
+	defer cancel()
+	defer server.stop()
+	defer client.Close(errors.New("test finished"))
+
+	var st *http2Server
+	waitWhileTrue(t, func() (bool, error) {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		if server.h == nil {
+			return true, errors.New("waiting for server transport")
+		}
+		st = server.h.t
+		return false, nil
+	})
+
+	// No deadline: an expiring stream would give the writer another frame and
+	// hide a flush failure that it ignored.
+	ctx, ctxCancel := context.WithCancel(context.Background())
+	defer ctxCancel()
+	stream, err := client.NewStream(ctx, &CallHdr{Method: "foo"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// NewStream returns before the headers are sent. A stream that is still
+	// unsent when the server closes the connection ends without a status.
+	waitWhileTrue(t, func() (bool, error) {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		if len(st.activeStreams) == 0 {
+			return true, errors.New("waiting for the server to receive the stream")
+		}
+		return false, nil
+	})
+	// Only expire writes. The request still reaches the server over the
+	// healthy read side, but the response cannot be flushed.
+	if err := st.conn.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// The server may already have retired the connection, having failed to
+	// flush a frame that it had queued. That fails this write.
+	if err := stream.Write(nil, newBufferSlice(expectedRequest), &WriteOptions{Last: true}); err != nil {
+		t.Logf("Write() failed: %v", err)
+	}
+	// Wait for less than the lifetime of the server's context: its expiry
+	// gives the writer another frame, which surfaces an ignored flush failure.
+	select {
+	case <-st.loopyWriterDone:
+	case <-time.After(defaultTestTimeout / 2):
+		t.Fatal("server writer did not exit")
+	}
+	select {
+	case <-stream.Done():
+		if got := stream.Status().Code(); got != codes.Unavailable {
+			t.Fatalf("pending RPC status = %v, want Unavailable", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("pending RPC still blocked after server writer exited")
+	}
+}
+
 func (s) TestWriteHeaderConnectionError(t *testing.T) {
 	server, client, cancel := setUp(t, 0, notifyCall)
 	defer cancel()
