@@ -709,7 +709,9 @@ func (l *loopyWriter) run() (err error) {
 					continue hasdata
 				}
 			}
-			l.framer.writer.Flush()
+			if err := l.framer.writer.Flush(); err != nil {
+				return err
+			}
 			break hasdata
 		}
 	}
