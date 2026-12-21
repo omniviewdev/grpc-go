@@ -24,6 +24,21 @@ import (
 	"google.golang.org/grpc/stats"
 )
 
+// ServerWriteFailureHandler is an optional extension to stats.Handler.
+// The server reports "timeout", "closed", or "io" with the connection's
+// tagged context after writer-initiated teardown and before ConnEnd.
+type ServerWriteFailureHandler interface {
+	HandleServerWriteFailure(ctx context.Context, class string)
+}
+
+func (ch *combinedHandler) HandleServerWriteFailure(ctx context.Context, class string) {
+	for _, h := range ch.handlers {
+		if reporter, ok := h.(ServerWriteFailureHandler); ok {
+			reporter.HandleServerWriteFailure(ctx, class)
+		}
+	}
+}
+
 type combinedHandler struct {
 	handlers []stats.Handler
 }

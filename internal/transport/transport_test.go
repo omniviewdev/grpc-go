@@ -49,10 +49,12 @@ import (
 	"google.golang.org/grpc/internal/grpctest"
 	"google.golang.org/grpc/internal/leakcheck"
 	imem "google.golang.org/grpc/internal/mem"
+	istats "google.golang.org/grpc/internal/stats"
 	"google.golang.org/grpc/internal/testutils"
 	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/resolver"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 )
 
@@ -2559,6 +2561,96 @@ func (s) TestHeadersHTTPStatusGRPCStatus(t *testing.T) {
 				t.Fatalf("want nil, got %v", r)
 			}
 		})
+	}
+}
+
+type writeFailureRecorder struct {
+	stats.Handler
+	ctx   context.Context
+	calls []string
+}
+
+func (h *writeFailureRecorder) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return context.WithValue(ctx, h, true)
+}
+
+func (h *writeFailureRecorder) HandleServerWriteFailure(ctx context.Context, class string) {
+	h.ctx = ctx
+	h.calls = append(h.calls, class)
+}
+
+func (s) TestServerWriteFailureStats(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want []string
+	}{
+		{"timeout", []string{"timeout"}},
+		{"shutdown", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := new(writeFailureRecorder), new(writeFailureRecorder)
+			h := istats.NewCombinedHandler(a, struct{ stats.Handler }{a}, b)
+			server, client := net.Pipe()
+			defer server.Close()
+			defer client.Close()
+			client.SetDeadline(time.Now().Add(defaultTestTimeout))
+			ready := make(chan ServerTransport, 1)
+			go func() {
+				st, err := NewServerTransport(server, &ServerConfig{StatsHandler: h, BufferPool: mem.DefaultBufferPool()})
+				if err != nil {
+					t.Errorf("NewServerTransport: %v", err)
+				}
+				ready <- st
+			}()
+			fr := http2.NewFramer(client, client)
+			if _, err := fr.ReadFrame(); err != nil {
+				t.Fatal(err)
+			}
+			// Fail the SETTINGS acknowledgement before the server tags the
+			// connection, or interrupt it with an ordinary local shutdown.
+			if tc.want != nil {
+				if err := server.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := client.Write(clientPreface); err != nil {
+				t.Fatal(err)
+			}
+			if err := fr.WriteSettings(); err != nil {
+				t.Fatal(err)
+			}
+			st := (<-ready).(*http2Server)
+			if tc.want == nil {
+				st.Close(errors.New("server stopping"))
+			}
+			select {
+			case <-st.loopyWriterDone:
+			case <-time.After(defaultTestTimeout):
+				t.Fatal("writer did not retire before TagConn")
+			}
+			ctx := h.TagConn(context.Background(), &stats.ConnTagInfo{})
+			st.HandleStreams(ctx, nil)
+			for _, r := range []*writeFailureRecorder{a, b} {
+				if diff := cmp.Diff(tc.want, r.calls); diff != "" {
+					t.Errorf("write failures (-want +got): %s", diff)
+				}
+				if tc.want != nil && r.ctx != ctx {
+					t.Error("write failure did not receive final TagConn context")
+				}
+			}
+		})
+	}
+}
+
+func (s) TestServerWriteFailureClass(t *testing.T) {
+	for err, want := range map[error]string{
+		net.ErrClosed:                 "closed",
+		io.ErrClosedPipe:              "closed",
+		errors.New("private details"): "io",
+	} {
+		if got := serverWriteFailureClass(toIOError(err)); got != want {
+			t.Errorf("serverWriteFailureClass(%v) = %q, want %q", err, got, want)
+		}
 	}
 }
 
