@@ -364,10 +364,12 @@ func NewServerTransport(conn net.Conn, config *ServerConfig) (_ ServerTransport,
 		t.loopy = newLoopyWriter(serverSide, t.framer, t.controlBuf, t.bdpEst, t.conn, t.logger, t.outgoingGoAwayHandler, t.bufferPool)
 		err := t.loopy.run()
 		close(t.loopyWriterDone)
-		if !isIOError(err) {
-			// Close the connection if a non-I/O error occurs (for I/O errors
-			// the reader will also encounter the error and close).  Wait 1
-			// second before closing the connection, or when the reader is done
+		if isIOError(err) {
+			// A write timeout can leave reads working. Retire the transport
+			// before it accepts more RPCs with no writer to send their replies.
+			t.Close(err)
+		} else {
+			// Wait 1 second before closing the connection, or until the reader is done
 			// (i.e. the client already closed the connection or a connection
 			// error occurred).  This avoids the potential problem where there
 			// is unread data on the receive side of the connection, which, if
