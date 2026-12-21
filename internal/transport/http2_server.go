@@ -42,6 +42,7 @@ import (
 	"google.golang.org/grpc/internal/grpclog"
 	"google.golang.org/grpc/internal/grpcutil"
 	"google.golang.org/grpc/internal/pretty"
+	istats "google.golang.org/grpc/internal/stats"
 	istatus "google.golang.org/grpc/internal/status"
 	"google.golang.org/grpc/internal/syscall"
 	transportinternal "google.golang.org/grpc/internal/transport/internal"
@@ -80,6 +81,7 @@ type http2Server struct {
 	loopy              *loopyWriter
 	readerDone         chan struct{} // sync point to enable testing.
 	loopyWriterDone    chan struct{}
+	writeFailure       string // Published by closing loopyWriterDone.
 	peer               peer.Peer
 	inTapHandle        tap.ServerInHandle
 	framer             *framer
@@ -363,12 +365,16 @@ func NewServerTransport(conn net.Conn, config *ServerConfig) (_ ServerTransport,
 	go func() {
 		t.loopy = newLoopyWriter(serverSide, t.framer, t.controlBuf, t.bdpEst, t.conn, t.logger, t.outgoingGoAwayHandler, t.bufferPool)
 		err := t.loopy.run()
-		close(t.loopyWriterDone)
 		if isIOError(err) {
 			// A write timeout can leave reads working. Retire the transport
 			// before it accepts more RPCs with no writer to send their replies.
-			t.Close(err)
+			// A concurrent Close may itself have interrupted the write.
+			if t.closeTransport(err) && t.stats != nil {
+				t.writeFailure = serverWriteFailureClass(err)
+			}
+			close(t.loopyWriterDone)
 		} else {
+			close(t.loopyWriterDone)
 			// Wait 1 second before closing the connection, or until the reader is done
 			// (i.e. the client already closed the connection or a connection
 			// error occurred).  This avoids the potential problem where there
@@ -677,6 +683,18 @@ func (t *http2Server) operateHeaders(ctx context.Context, frame *http2.MetaHeade
 	return nil
 }
 
+func serverWriteFailureClass(err error) string {
+	var ne net.Error
+	switch {
+	case errors.As(err, &ne) && ne.Timeout():
+		return "timeout"
+	case errors.Is(err, net.ErrClosed), errors.Is(err, io.ErrClosedPipe):
+		return "closed"
+	default:
+		return "io"
+	}
+}
+
 // HandleStreams receives incoming streams using the given handler. This is
 // typically run in a separate goroutine.
 // traceCtx attaches trace to ctx and returns the new context.
@@ -684,6 +702,13 @@ func (t *http2Server) HandleStreams(ctx context.Context, handle func(*ServerStre
 	defer func() {
 		close(t.readerDone)
 		<-t.loopyWriterDone
+		// The writer can exit before TagConn. Report from the reader with
+		// the final tagged context, never on the teardown path.
+		if t.writeFailure != "" {
+			if h, ok := t.stats.(istats.ServerWriteFailureHandler); ok {
+				h.HandleServerWriteFailure(ctx, t.writeFailure)
+			}
+		}
 	}()
 	for {
 		t.controlBuf.throttle()
@@ -1336,10 +1361,15 @@ func (t *http2Server) keepalive() {
 // TODO(zhaoq): Now the destruction is not blocked on any pending streams. This
 // could cause some resource issue. Revisit this later.
 func (t *http2Server) Close(err error) {
+	t.closeTransport(err)
+}
+
+// closeTransport returns true only for the caller that initiated teardown.
+func (t *http2Server) closeTransport(err error) bool {
 	t.mu.Lock()
 	if t.state == closing {
 		t.mu.Unlock()
-		return
+		return false
 	}
 	if t.logger.V(logLevel) {
 		t.logger.Infof("Closing: %v", err)
@@ -1361,6 +1391,7 @@ func (t *http2Server) Close(err error) {
 			s.receivePolicy.releaseWithError(serverReceiveContextErr(s))
 		}
 	}
+	return true
 }
 
 func serverReceiveContextErr(s *ServerStream) error {
