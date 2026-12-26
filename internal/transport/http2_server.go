@@ -642,7 +642,17 @@ func (t *http2Server) operateHeaders(ctx context.Context, frame *http2.MetaHeade
 				t.Close(err)
 				return
 			}
-			_ = t.writeStatus(s, status.Convert(err))
+			st := status.Convert(err)
+			// writeStatus reads the stream's context, which the handler
+			// goroutine replaces until it has called SetContext.
+			p.mu.Lock()
+			if !p.contextSet {
+				p.held = st
+				p.mu.Unlock()
+				return
+			}
+			p.mu.Unlock()
+			_ = t.writeStatus(s, st)
 		}
 		s.receivePolicy = p
 		s.trReader.reader.policy = p

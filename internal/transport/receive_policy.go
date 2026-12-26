@@ -61,6 +61,10 @@ type receivePolicy struct {
 	err           error
 	done          chan struct{}
 	reader        *recvBufferReader
+	// Server only. Until ServerStream.SetContext is called, a refusal is held
+	// for it to write. Both are guarded by mu.
+	contextSet bool
+	held       *status.Status
 }
 
 // armLocked keeps one timer for the earliest logical-message or physical-frame

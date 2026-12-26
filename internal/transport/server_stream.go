@@ -122,6 +122,15 @@ func (s *ServerStream) SetSendCompress(name string) error {
 // stats handler callouts all move to gRPC layer.
 func (s *ServerStream) SetContext(ctx context.Context) {
 	s.ctx = ctx
+	if p := s.receivePolicy; p != nil {
+		p.mu.Lock()
+		p.contextSet = true
+		held := p.held
+		p.mu.Unlock()
+		if held != nil {
+			go s.st.writeStatus(s, held)
+		}
+	}
 }
 
 // ClientAdvertisedCompressors returns the compressor names advertised by the
