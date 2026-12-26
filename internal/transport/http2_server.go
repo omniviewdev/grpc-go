@@ -628,10 +628,18 @@ func (t *http2Server) operateHeaders(ctx context.Context, frame *http2.MetaHeade
 	limit, limited := t.methodRecvLimits[s.method]
 	readTimeout := t.methodReadTimeouts[s.method]
 	if limited || readTimeout > 0 {
-		p := &receivePolicy{limit: limit, hasLimit: limited, timeout: readTimeout, done: make(chan struct{}), reader: &s.trReader.reader}
+		p := &receivePolicy{limit: limit, hasLimit: limited, timeout: readTimeout, done: make(chan struct{}), contextSet: make(chan struct{}), reader: &s.trReader.reader}
 		p.fail = func(err error, physical bool) {
 			if physical && status.Code(err) == codes.DeadlineExceeded {
 				t.Close(err)
+				return
+			}
+			// writeStatus reads the stream's context, which the handler
+			// goroutine replaces until it has called SetContext.
+			select {
+			case <-p.contextSet:
+			case <-s.ctxDone:
+				// The stream ended first, e.g. with a status from the server.
 				return
 			}
 			_ = t.writeStatus(s, status.Convert(err))

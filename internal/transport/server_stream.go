@@ -119,9 +119,12 @@ func (s *ServerStream) SetSendCompress(name string) error {
 }
 
 // SetContext sets the context of the stream. This will be deleted once the
-// stats handler callouts all move to gRPC layer.
+// stats handler callouts all move to gRPC layer. It must be called only once.
 func (s *ServerStream) SetContext(ctx context.Context) {
 	s.ctx = ctx
+	if p := s.receivePolicy; p != nil {
+		close(p.contextSet)
+	}
 }
 
 // ClientAdvertisedCompressors returns the compressor names advertised by the
