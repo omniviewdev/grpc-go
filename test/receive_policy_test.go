@@ -37,8 +37,11 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	_ "google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/experimental"
+	"google.golang.org/grpc/internal/stubserver"
+	"google.golang.org/grpc/internal/testutils"
 	testgrpc "google.golang.org/grpc/interop/grpc_testing"
 	testpb "google.golang.org/grpc/interop/grpc_testing"
+	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 )
 
@@ -302,6 +305,51 @@ func (s) TestReceivePolicyUnaryTCP(t *testing.T) {
 	}
 	if err := call(16, 16); err != nil {
 		t.Fatalf("unary call after rejected calls: %v", err)
+	}
+}
+
+// Tests that a request refused from its announced length, before the handler
+// goroutine has tagged the RPC's context, reports its trailer to the stats
+// handler on the tagged context.
+func (s) TestReceivePolicyRefusalDuringStreamSetup(t *testing.T) {
+	const method = "/grpc.testing.TestService/UnaryCall"
+	type tagKey struct{}
+	trailerTagged := make(chan bool, 1)
+	sh := &testutils.StubStatsHandler{
+		TagRPCF: func(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+			// Give the refusal time to overtake the handler goroutine.
+			time.Sleep(defaultTestShortTimeout)
+			return context.WithValue(ctx, tagKey{}, true)
+		},
+		HandleRPCF: func(ctx context.Context, rs stats.RPCStats) {
+			if _, ok := rs.(*stats.OutTrailer); ok && !rs.IsClient() {
+				trailerTagged <- ctx.Value(tagKey{}) != nil
+			}
+		},
+	}
+	ss := &stubserver.StubServer{
+		UnaryCallF: func(context.Context, *testpb.SimpleRequest) (*testpb.SimpleResponse, error) {
+			return &testpb.SimpleResponse{}, nil
+		},
+	}
+	if err := ss.Start([]grpc.ServerOption{grpc.MethodMaxRecvMsgSize(method, 64), grpc.StatsHandler(sh)}); err != nil {
+		t.Fatalf("Error starting endpoint server: %v", err)
+	}
+	defer ss.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	_, err := ss.Client.UnaryCall(ctx, &testpb.SimpleRequest{Payload: &testpb.Payload{Body: make([]byte, 128)}})
+	if got, want := status.Code(err), codes.ResourceExhausted; got != want {
+		t.Fatalf("UnaryCall() returned code %v, want %v", got, want)
+	}
+	select {
+	case tagged := <-trailerTagged:
+		if !tagged {
+			t.Fatal("OutTrailer was reported on a context without the TagRPC value")
+		}
+	case <-ctx.Done():
+		t.Fatal("Timeout waiting for the server's OutTrailer")
 	}
 }
 

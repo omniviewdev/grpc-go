@@ -61,6 +61,8 @@ type receivePolicy struct {
 	err           error
 	done          chan struct{}
 	reader        *recvBufferReader
+	// contextSet is closed by ServerStream.SetContext. It is nil on the client.
+	contextSet chan struct{}
 }
 
 // armLocked keeps one timer for the earliest logical-message or physical-frame
