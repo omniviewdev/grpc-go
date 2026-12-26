@@ -2683,21 +2683,39 @@ func testServerWriteFailureReleasesPendingRPC(t *testing.T, writeBufferSize int)
 		return false, nil
 	})
 
-	stream, err := client.NewStream(context.Background(), &CallHdr{Method: "foo"}, nil)
+	// No deadline: an expiring stream would give the writer another frame and
+	// hide a flush failure that it ignored.
+	ctx, ctxCancel := context.WithCancel(context.Background())
+	defer ctxCancel()
+	stream, err := client.NewStream(ctx, &CallHdr{Method: "foo"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// NewStream returns before the headers are sent. A stream that is still
+	// unsent when the server closes the connection ends without a status.
+	waitWhileTrue(t, func() (bool, error) {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		if len(st.activeStreams) == 0 {
+			return true, errors.New("waiting for the server to receive the stream")
+		}
+		return false, nil
+	})
 	// Only expire writes. The request still reaches the server over the
 	// healthy read side, but the response cannot be flushed.
 	if err := st.conn.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
+	// The server may already have retired the connection, having failed to
+	// flush a frame that it had queued. That fails this write.
 	if err := stream.Write(nil, newBufferSlice(expectedRequest), &WriteOptions{Last: true}); err != nil {
-		t.Fatal(err)
+		t.Logf("Write() failed: %v", err)
 	}
+	// Wait for less than the lifetime of the server's context: its expiry
+	// gives the writer another frame, which surfaces an ignored flush failure.
 	select {
 	case <-st.loopyWriterDone:
-	case <-time.After(defaultTestTimeout):
+	case <-time.After(defaultTestTimeout / 2):
 		t.Fatal("server writer did not exit")
 	}
 	select {
