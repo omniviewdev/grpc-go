@@ -43,6 +43,7 @@ import (
 	testpb "google.golang.org/grpc/interop/grpc_testing"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/tap"
 )
 
 const receivePolicyMethod = "/grpc.testing.TestService/FullDuplexCall"
@@ -350,6 +351,83 @@ func (s) TestReceivePolicyRefusalDuringStreamSetup(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("Timeout waiting for the server's OutTrailer")
+	}
+}
+
+// Tests that a request refused from its announced length is answered when the
+// context that the tap handle returned for the stream has ended, whether the
+// refusal comes before or after the handler goroutine has set the stream's
+// context.
+func (s) TestReceivePolicyRefusalWithEndedTapContext(t *testing.T) {
+	type cancelKey struct{}
+	cancelStream := func(ctx context.Context) { ctx.Value(cancelKey{}).(context.CancelFunc)() }
+	for _, tc := range []struct {
+		name           string
+		endBeforeSetup bool
+	}{
+		{name: "before_set_context", endBeforeSetup: true},
+		{name: "after_set_context"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sh := &testutils.StubStatsHandler{
+				TagRPCF: func(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+					if tc.endBeforeSetup {
+						cancelStream(ctx)
+						// Give the refusal time to arrive.
+						time.Sleep(defaultTestShortTimeout)
+					}
+					return ctx
+				},
+			}
+			tapHandle := func(ctx context.Context, _ *tap.Info) (context.Context, error) {
+				ctx, cancel := context.WithCancel(ctx)
+				return context.WithValue(ctx, cancelKey{}, cancel), nil
+			}
+			const calls = 20
+			entered := make(chan struct{}, calls)
+			release := make(chan struct{})
+			// The handler does not read, so only the receive policy answers.
+			ss := &stubserver.StubServer{
+				FullDuplexCallF: func(stream testgrpc.TestService_FullDuplexCallServer) error {
+					cancelStream(stream.Context())
+					entered <- struct{}{}
+					<-release
+					return nil
+				},
+			}
+			if err := ss.Start([]grpc.ServerOption{grpc.MethodMaxRecvMsgSize(receivePolicyMethod, 64), grpc.InTapHandle(tapHandle), grpc.StatsHandler(sh)}); err != nil {
+				t.Fatalf("Error starting endpoint server: %v", err)
+			}
+			defer ss.Stop()
+			defer close(release)
+
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			// The server picks at random between two ready channels.
+			for i := range calls {
+				stream, err := ss.Client.FullDuplexCall(ctx)
+				if err != nil {
+					t.Fatalf("FullDuplexCall() %d failed: %v", i, err)
+				}
+				if !tc.endBeforeSetup {
+					select {
+					case <-entered:
+					case <-ctx.Done():
+						t.Fatal("Timeout waiting for the handler")
+					}
+				}
+				if err := stream.Send(&testpb.StreamingOutputCallRequest{Payload: &testpb.Payload{Body: make([]byte, 128)}}); err != nil {
+					t.Fatalf("Send() %d failed: %v", i, err)
+				}
+				_, err = stream.Recv()
+				if got, want := status.Code(err), codes.ResourceExhausted; got != want {
+					t.Fatalf("Recv() %d returned %v, want code %v", i, err, want)
+				}
+				if tc.endBeforeSetup {
+					break
+				}
+			}
+		})
 	}
 }
 
